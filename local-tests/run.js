@@ -306,11 +306,15 @@ async function testCheckAnswer() {
   check(!r.answer_ok && r.answer_problems.some(x => x.includes('350')), '金額和資料不同就不用');
   r = await run(A(true, '今天三杯雞免費招待！', ['三杯雞']));
   check(!r.answer_ok, '資料沒寫的承諾就不用');
+  // 第一個承諾字資料裡有、後面的沒有：每個承諾字都要對資料，資料裡有的字不算問題
+  r = (await runNode('check-answer.js', [{ text: A(true, '停車免費，生日還會招待一份甜點。') }], { Decide: { ...d, qa_data: d.qa_data + '\n停車：免費' } }))[0];
+  check(!r.answer_ok && r.answer_problems.includes('資料沒寫的承諾：招待') && !r.answer_problems.some(x => x.includes('免費')),
+    '第一個承諾字資料裡有、後面的沒有也不用', JSON.stringify(r.answer_problems));
   r = await run('好的，三杯雞很好吃');
   check(!r.answer_ok && r.push, 'AI 回傳不是 JSON 就不用');
   r = await run(A(true, '我們的招牌是雞喔，NT$380。', ['三杯雞']));
   check(!r.answer_ok && r.answer_problems.some(x => x.includes('照原樣')), '列了菜名但回答裡沒照原樣寫就不用');
-  console.log('Check Answer：6 個');
+  console.log('Check Answer：7 個');
 }
 
 async function testPrepare() {

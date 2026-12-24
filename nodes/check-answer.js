@@ -31,8 +31,9 @@ else {
     if (!prices.has(n)) problems.push(`金額不在資料裡：${n}`);
   }
   // 優惠、招待這類承諾，資料裡沒寫就不能出現
-  const p = answer.match(PROMISE);
-  if (p && !data.includes(p[0])) problems.push(`資料沒寫的承諾：${p[0]}`);
+  for (const w of new Set(answer.match(new RegExp(PROMISE.source, 'g')) ?? [])) {
+    if (!data.includes(w)) problems.push(`資料沒寫的承諾：${w}`);
+  }
 }
 const ok = problems.length === 0;
 const reply = [d.reply_prefix, ok ? answer : FALLBACK].filter(Boolean).join('\n\n') + (d.reply_suffix ?? '');
