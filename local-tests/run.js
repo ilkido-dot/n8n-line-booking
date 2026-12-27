@@ -310,11 +310,19 @@ async function testCheckAnswer() {
   r = (await runNode('check-answer.js', [{ text: A(true, '停車免費，生日還會招待一份甜點。') }], { Decide: { ...d, qa_data: d.qa_data + '\n停車：免費' } }))[0];
   check(!r.answer_ok && r.answer_problems.includes('資料沒寫的承諾：招待') && !r.answer_problems.some(x => x.includes('免費')),
     '第一個承諾字資料裡有、後面的沒有也不用', JSON.stringify(r.answer_problems));
+  // 說法規則：found 是 true，回答卻自己說資料沒有、或叫客人去問，就不用；「聯繫店家」不在用詞清單裡
+  r = await run(A(true, '小包廂的隔音資料沒有詳細說明，如需確認可以直接問店家。'));
+  check(!r.answer_ok && r.answer_problems.includes('回答說資料沒有或叫客人去問：資料沒有') && r.answer_problems.includes('回答說資料沒有或叫客人去問：問店家'),
+    '回答說資料沒有、叫客人問店家就不用', JSON.stringify(r.answer_problems));
+  r = await run(A(true, '想確認辣度的話，點餐時可以直接詢問服務人員喔。'));
+  check(!r.answer_ok && r.answer_problems.includes('回答說資料沒有或叫客人去問：問服務人員'), '叫客人問服務人員就不用', JSON.stringify(r.answer_problems));
+  r = await run(A(true, '20 位以上的團體請直接聯繫店家。'));
+  check(r.answer_ok, '叫客人聯繫店家不在用詞清單裡，照樣用', JSON.stringify(r.answer_problems));
   r = await run('好的，三杯雞很好吃');
   check(!r.answer_ok && r.push, 'AI 回傳不是 JSON 就不用');
   r = await run(A(true, '我們的招牌是雞喔，NT$380。', ['三杯雞']));
   check(!r.answer_ok && r.answer_problems.some(x => x.includes('照原樣')), '列了菜名但回答裡沒照原樣寫就不用');
-  console.log('Check Answer：7 個');
+  console.log('Check Answer：10 個');
 }
 
 async function testPrepare() {

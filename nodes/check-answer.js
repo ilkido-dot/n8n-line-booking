@@ -3,6 +3,7 @@ const d = $('Decide').first().json;
 const raw = String($input.first().json.text ?? '');
 const FALLBACK = '這個問題小幫手答不出來，已經轉給店家，店家會再回覆您。';
 const PROMISE = /免費|招待|打折|折扣|優惠|贈送|送您|送你|保證|保留/;
+const SAYS_NO = /資料裡沒有|資料沒有|沒有資料|問店家|問服務人員/;
 
 function parse(s) {
   const m = s.match(/\{[\s\S]*\}/);
@@ -34,6 +35,8 @@ else {
   for (const w of new Set(answer.match(new RegExp(PROMISE.source, 'g')) ?? [])) {
     if (!data.includes(w)) problems.push(`資料沒寫的承諾：${w}`);
   }
+  // 說法規則：found 是 true，回答卻自己說資料沒有、或叫客人去問，就轉給店家
+  if (a.found === true) for (const w of new Set(answer.match(new RegExp(SAYS_NO.source, 'g')) ?? [])) problems.push(`回答說資料沒有或叫客人去問：${w}`);
 }
 const ok = problems.length === 0;
 const reply = [d.reply_prefix, ok ? answer : FALLBACK].filter(Boolean).join('\n\n') + (d.reply_suffix ?? '');
