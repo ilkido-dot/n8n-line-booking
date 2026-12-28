@@ -347,6 +347,27 @@ function proposeChange(b, prior, intent) {
 const TOPICS = ['hours', 'room', 'performance', 'menu', 'other'];
 const INFO_LABEL = { hours: '營業時間', booking: '訂位', rooms: '包廂', performance: '表演', parking: '停車', payment: '付款' };
 const info = ctx.store_info ?? {};
+const TO_STORE = '這個問題小幫手答不出來，已經轉給店家，店家會再回覆您。';
+
+// ===== 客人是不是指明別家分店 =====
+// 店家資料只有民權店的。客人指明別家時不能套模板，直接轉給店家，不呼叫 AI
+// 店名清單：store-kb-qa 的 branches.json 扣掉民權店，去掉「店」字；別的叫法是沒有民權店的縣市和簡稱
+const OTHER_STORES = ['南港', '內湖', '信義', '公館', '士林', '天母', '西門', '松山', '板橋', '新莊', '三重', '中和', '新店', '淡水', '桃園', '中壢', '竹北', '台中一中', '逢甲'];
+const OTHER_ALIASES = ['新北', '新竹', '台中', '一中'];
+const STORE_NAMES = [...OTHER_STORES, ...OTHER_ALIASES].sort((a, b) => b.length - a.length).join('|');   // 長的先比，「台中一中」才不會只比到「台中」
+const TIME_WORD = '(?:平日|假日|週末|(?:週|禮拜|星期)[一二三四五六日天]|今天|明天|今晚|晚上|中午|下午)?';
+const OTHER_STORE_RULES = [
+  // 條件一：店名後面接「店、分店、那家」這類字；「西門町那家」「逢甲夜市那間」這種中間夾地標的也算
+  new RegExp(`(?:${STORE_NAMES})(?:的?(?:店|分店|門市|[那哪這][家間])|(?:町|夜市|車站|站)的?那[家間])`),
+  // 條件二：只說地名，後面直接接問店家的詞（中間可以夾時間）；前面是「從、住、在」這類字的是出發地，不算；「有事、有點遠」不是在問有沒有
+  new RegExp(`(?<![從住在離到往去來])(?:${STORE_NAMES})(?:的|那邊|\\s)*${TIME_WORD}(?:的|都|也|還|\\s)*(?:有(?!事|點)|幾點|開到|營業|包廂|低消|駐唱|表演)`),
+  // 條件三：沒講哪一家，但明講是別家
+  /(?:其他|別家|別的|別間)的?(?:分店|店)/,
+];
+const storeText = String(ctx.text ?? '').replace(/臺/g, '台');
+const otherStoreRule = OTHER_STORE_RULES.findIndex(r => r.test(storeText)) + 1;   // 符合第幾條；0 是沒有指明別家
+// 訂位訊息寫了別家：提醒客人這裡收的是民權店的訂位。只看條件一，免得「林信義」「陳公館」這種名字也觸發
+const STORE_NOTE = OTHER_STORE_RULES[0].test(storeText) ? '\n\n提醒您：這個帳號收的是民權店的訂位。要訂別家分店，請直接聯絡那一家。' : '';
 const perfs = ctx.performances ?? [];
 const menuRows = ctx.menu ?? [];
 const topicsOf = a => [...new Set((Array.isArray(a.topics) ? a.topics : []).filter(t => TOPICS.includes(t)))];
@@ -386,6 +407,7 @@ function qaPack(topics) {
 function answerQuestion(topics) {
   const needAi = topics.length === 0 || topics.some(t => t === 'menu' || t === 'other');
   if (!needAi) {
+    if (otherStoreRule) return { mode: 'other_store', push: `客人的問題小幫手答不出來：\n「${ctx.text}」` };
     const parts = topics.map(templateAnswer);
     if (parts.every(Boolean)) return { mode: 'template', text: parts.join('\n\n') };
   }
@@ -394,10 +416,13 @@ function answerQuestion(topics) {
 // 訂位訊息裡順便問了問題：模板直接接在回覆後面；要 AI 回答的，交給下一步接
 let qaExtra = null;
 function withAnswer(o) {
-  if (!qaExtra) return o;
-  if (qaExtra.mode === 'template') return { ...o, reply: `${o.reply}\n\n${qaExtra.text}` };
+  if (!qaExtra) return { ...o, reply: o.reply + STORE_NOTE };
+  if (qaExtra.mode === 'template') return { ...o, reply: `${o.reply}\n\n${qaExtra.text}${STORE_NOTE}` };
+  // 問的是別家：回覆後面說已經轉給店家；訂位自己的通知和這個問題的通知都要送
+  if (qaExtra.mode === 'other_store') return { ...o, answer_mode: 'other_store', reply: `${o.reply}\n\n${TO_STORE}${STORE_NOTE}`,
+    push: [o.push, qaExtra.push].filter(Boolean).join('\n\n') };
   const { mode, ...pack } = qaExtra;
-  return { ...o, answer_mode: 'ai', ...pack, reply_prefix: o.reply, reply_suffix: '' };
+  return { ...o, answer_mode: 'ai', ...pack, reply_prefix: o.reply, reply_suffix: STORE_NOTE };
 }
 
 // ===== 問包廂大小 =====
@@ -411,9 +436,10 @@ function askRoom(merged, free, errs) {
   if (free.length > 1) q = '最後請問要小包廂還是大包廂？';
   else if (errs.length) q = `這個時間${name}還有空，要改訂${name}嗎？要的話請回「好」，或告訴我其他時間。`;
   else q = `這個時段${TYPE_NAME[free[0] === 'small' ? 'large' : 'small']}已經訂滿了，只剩${name}，要訂${name}嗎？要的話請回「好」，或告訴我其他時間。`;
-  parts.push(q + (info.rooms ? `\n（${info.rooms}）` : ''));
-  // 問包廂大小時已經附上包廂說明；客人問的如果是包廂，就不再重複回答
-  if (qaExtra && info.rooms && topicsOf(ai).includes('room')) {
+  // 這裡附的是民權店的包廂；客人指明別家時要標出來，免得以為是那一家的
+  parts.push(q + (info.rooms ? `\n（${otherStoreRule ? '民權店的包廂：' : ''}${info.rooms}）` : ''));
+  // 問包廂大小時已經附上包廂說明；客人問的如果是包廂，就不再重複回答。問的是別家的包廂不算：這裡附的是民權店的
+  if (qaExtra && qaExtra.mode !== 'other_store' && info.rooms && topicsOf(ai).includes('room')) {
     const rest = topicsOf(ai).filter(t => t !== 'room');
     qaExtra = rest.length ? answerQuestion(rest) : null;
   }
@@ -539,9 +565,12 @@ if (intent === 'question') {
   if (qa.mode === 'template') {
     return finish({ action: 'answer', intent, answer_mode: 'template', ...clearPending(), reply: qa.text + reminder() });
   }
+  if (qa.mode === 'other_store') {
+    return finish({ action: 'answer', intent, answer_mode: 'other_store', ...clearPending(), reply: TO_STORE + reminder(), push: qa.push });
+  }
   const { mode, ...pack } = qa;
   return finish({ action: 'answer', intent, answer_mode: 'ai', ...pack, reply_prefix: '', reply_suffix: reminder(),
-    ...clearPending(), reply: '這個問題小幫手答不出來，已經轉給店家，店家會再回覆您。' });
+    ...clearPending(), reply: TO_STORE });
 }
 if (intent !== 'booking' && !gaveSomething) {
   return finish({ action: 'none', intent, has_question: hasQuestion, ...clearPending(), reply: GREETING + reminder() });

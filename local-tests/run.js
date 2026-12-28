@@ -348,6 +348,80 @@ async function testPrepare() {
   console.log('Prepare：6 個');
 }
 
+async function testOtherStore() {
+  // 8. 指明別家分店：不套民權店的模板、不呼叫 AI，轉給店家；訂位訊息寫了別家要提醒
+  const now = '2026-11-03T15:00:00+08:00';
+  const at19 = { date_kind: 'absolute', month: 11, day: 20, hour: 7, minute: 0, period: 'evening' };
+  const ASKED = '已經轉給店家', NOTE = '提醒您：這個帳號收的是民權店的訂位。要訂別家分店，請直接聯絡那一家。';
+  const count = (s, w) => String(s).split(w).length - 1;
+  const ask = (text, topics, extra = {}, draft = null, bookings = []) => decideOnce(now, X({ intent: 'question', has_question: true, topics, ...extra }), draft, bookings, text);
+  const book = (text, extra = {}, bookings = []) => decideOnce(now, { ...at19, ...extra }, null, bookings, text);
+  const toStore = text => `客人的問題小幫手答不出來：\n「${text}」`;
+  const t = [];
+  let text, j;
+  // 一般問題
+  for (const [name, q, topics] of [['店名加「店」', '南港店有包廂嗎', ['room']], ['只說地名', '竹北幾點關門', ['hours']],
+    ['其他分店', '其他分店有表演嗎', ['performance']], ['同時提到民權店和別家', '民權店跟內湖店哪家晚關', ['hours']]]) {
+    j = await ask(q, topics);
+    t.push([j.action === 'answer' && j.answer_mode === 'other_store' && j.reply.includes(ASKED) && j.push === toStore(q)
+      && !/NT\$|11:00|表演/.test(j.reply) && !j.reply.includes(NOTE), `問別家（${name}）：轉給店家，不給民權店的資料`, j.reply]);
+  }
+  // 撞到店名的字、出發地：照樣套模板
+  for (const [q, topics] of [['晚星三重奏今天有來嗎', ['performance']], ['從新莊過去，包廂低消多少', ['room']]]) {
+    j = await ask(q, topics);
+    t.push([j.answer_mode === 'template' && !j.push && !j.reply.includes(ASKED), `不是問別家：${q}`, j.reply]);
+  }
+  // 五項都齊、還沒選大小（askRoom），順便問別家的包廂：問題不能丟掉，店家要收到通知
+  text = '訂士林店 11/20 晚上7點 4位 王 0912345678，包廂低消多少';
+  j = await book(text, { room_type: null, has_question: true, topics: ['room'] });
+  t.push([j.action === 'ask_room' && count(j.reply, ASKED) === 1 && j.push === toStore(text) && j.answer_mode === 'other_store', '問包廂大小時又問別家的包廂：問題轉給店家', JSON.stringify([j.reply, j.push])]);
+  t.push([count(j.reply, NOTE) === 1 && j.reply.endsWith(NOTE), '問包廂大小、寫了別家：最後提醒一次', j.reply]);
+  j = await book(text, { room_type: null, has_question: true, topics: ['room', 'hours'] });
+  t.push([j.action === 'ask_room' && count(j.reply, ASKED) === 1 && j.push === toStore(text), '同時問別家的包廂和營業時間：只轉一次', j.reply]);
+  // 訂位成立又問別家：訂位通知和問題通知都要在
+  text = '訂士林店 11/20 晚上7點 4位 小包廂 王 0912345678，那邊開到幾點';
+  j = await book(text, { has_question: true, topics: ['hours'] });
+  t.push([j.action === 'create_booking' && j.push.startsWith('新訂位待確認') && j.push.endsWith(toStore(text)) && count(j.reply, NOTE) === 1, '訂位成立又問別家：兩個通知都在', j.push]);
+  // 資料不齊
+  text = '想訂士林店 11/20 晚上7點，開到幾點';
+  j = await book(text, { people: null, name: null, phone: null, room_type: null, has_question: true, topics: ['hours'] });
+  t.push([j.action === 'save_draft' && j.push === toStore(text) && count(j.reply, NOTE) === 1 && !j.reply.includes('營業時間'), '資料不齊又問別家', j.reply]);
+  // 提醒只出現在寫了別家的那一則
+  j = await book('訂士林店 11/20 晚上7點 4位 王 0912345678', { room_type: null });
+  t.push([j.action === 'ask_room' && count(j.reply, NOTE) === 1 && !j.push && j.answer_mode === null, '寫了別家、沒問問題：只有提醒', j.reply]);
+  const draft = { ...j.draft_next };
+  j = await decideOnce(now, X({ room_type: 'small' }), draft, [], '小包廂');
+  t.push([j.action === 'create_booking' && !j.reply.includes('提醒您') && j.push.startsWith('新訂位待確認') && !j.push.includes('答不出來'), '下一則沒寫別家：沒有提醒', j.reply]);
+  j = await book('11/20 晚上7點 4位 林信義 0912345678 小包廂', { name: '林信義' });
+  t.push([j.action === 'create_booking' && !j.reply.includes('提醒您'), '名字撞到店名：沒有提醒', j.reply]);
+  // 訂位時問別家的停車（要 AI 答的）：照舊走 AI，提醒放在 AI 回答後面
+  j = await book('訂士林店 11/20 晚上7點 4位 小包廂 王 0912345678，可以停車嗎', { has_question: true, topics: ['other'] });
+  const [r] = await runNode('check-answer.js', [{ text: A(true, '附近有收費停車場。') }], { Decide: j });
+  t.push([j.answer_mode === 'ai' && r.reply.endsWith(NOTE) && count(r.reply, NOTE) === 1, '要 AI 回答的問題：提醒接在回答後面', r.reply]);
+  // 問包廂大小時附的是民權店的包廂說明：指明別家才標「民權店的包廂：」，沒提別家不能出現
+  const LABEL = '（民權店的包廂：小包廂 A、B';
+  const full = [1, 2, 3].map((id, i) => ({ id, user_id: 'Y', date: '2026-11-20', time: '19:00', people: 2, name: '佔', phone: '0900000000', room: 'ABC'[i], status: '待確認' }));
+  for (const [name, q, extra, bookings] of [
+    ['只說地名又問包廂', '11/20 晚上7點 4位 王 0912345678，竹北包廂低消多少', { has_question: true, topics: ['room'] }, []],
+    ['寫了店名、沒問問題', '訂士林店 11/20 晚上7點 4位 王 0912345678', {}, []],
+    ['其他分店', '11/20 晚上7點 4位 王 0912345678，其他分店包廂低消多少', { has_question: true, topics: ['room'] }, []],
+    ['要的大小滿了，改問另一種', '訂士林店 11/20 晚上7點 4位 大包廂 王 0912345678', { room_type: 'large' }, [full[2]]]]) {
+    j = await book(q, { room_type: null, ...extra }, bookings);
+    t.push([j.action === 'ask_room' && count(j.reply, LABEL) === 1 && count(j.reply, '民權店的包廂') === 1, `包廂標示（${name}）：有標`, j.reply]);
+    if (name === '只說地名又問包廂') t.push([j.reply.includes(ASKED) && j.push === toStore(q) && !j.reply.includes(NOTE), '只說地名又問包廂：問題轉給店家，沒有提醒', j.reply]);
+  }
+  for (const [name, q, extra] of [
+    ['沒問問題', '11/20 晚上7點 4位 王 0912345678', {}],
+    ['問本店的包廂', '11/20 晚上7點 4位 王 0912345678，包廂低消多少', { has_question: true, topics: ['room'] }],
+    ['名字撞到店名', '11/20 晚上7點 4位 林信義 0912345678', { name: '林信義' }],
+    ['地名是出發地', '從新莊過去，11/20 晚上7點 4位 王 0912345678', {}]]) {
+    j = await book(q, { room_type: null, ...extra });
+    t.push([j.action === 'ask_room' && !j.reply.includes('民權店') && j.reply.includes('（小包廂 A、B'), `包廂標示（${name}）：沒提別家就不標`, j.reply]);
+  }
+  for (const [ok, name, detail] of t) check(ok, name, detail);
+  console.log('別家分店：', t.length, '個');
+}
+
 async function testSignature() {
   // 4. 簽章比對：Sign Body（Crypto 節點）算出的值放在 expected_signature，這裡用 Node 的 crypto 模擬它
   const secret = 'local-test-secret';
@@ -375,6 +449,7 @@ async function testSignature() {
   await testChangeCancel();
   await testRooms();
   await testCheckAnswer();
+  await testOtherStore();
   await testSignature();
   console.log(fail === 0 ? `全部通過（${pass} 項）` : `${fail} 項失敗，${pass} 項通過`);
   process.exit(fail ? 1 : 0);
