@@ -21,9 +21,10 @@ else {
   if (a.found !== true) problems.push('資料裡沒有答案');
   else if (!answer) problems.push('沒有回答內容');
   if (answer.length > 200) problems.push('回答太長');
-  // AI 說它提到的菜名、表演者，都要在資料裡
-  for (const x of a.dishes ?? []) if (!(d.qa_menu ?? []).includes(x)) problems.push(`菜名不在菜單上：${x}`);
-  for (const x of a.performers ?? []) if (!(d.qa_performers ?? []).includes(x)) problems.push(`表演者不在節目表上：${x}`);
+  // AI 說它提到的菜名、表演者，都要在資料裡。先照原字比；不在名單上，才去掉結尾的全形括號再比一次（AI 會把類型一起列進來，例如「阿哲（鋼琴）」）
+  const listed = (names, x) => names.includes(x) || names.includes(String(x).replace(/（[^（）]*）$/, ''));
+  for (const x of a.dishes ?? []) if (!listed(d.qa_menu ?? [], x)) problems.push(`菜名不在菜單上：${x}`);
+  for (const x of a.performers ?? []) if (!listed(d.qa_performers ?? [], x)) problems.push(`表演者不在節目表上：${x}`);
   // 列出來的菜名、表演者，回答裡要照原樣寫出來（例如菜單是「招牌烤雞」，回答只寫「烤雞」就不算）
   for (const x of [...(a.dishes ?? []), ...(a.performers ?? [])]) if (!answer.includes(x)) problems.push(`回答裡沒有照原樣寫出：${x}`);
   // 回答裡的金額（NT$ 後面或「元」前面的數字），都要在資料裡出現過

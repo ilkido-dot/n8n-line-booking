@@ -249,8 +249,14 @@ const base = {
   test_id: ctx.test_id ?? null, title: ctx.title ?? null, step: ctx.step ?? null, expect: ctx.expect ?? null,
 };
 let ai = null;
+// 客人提到過敏就馬上通知店家，附客人原文；訂位流程和給客人的回覆不變。放在這裡，取消、改期、資料不齊這些出口都會經過
+// 有問問題的，answerQuestion() 已經把原文轉給店家了（通知裡有「原文」），不再重複
+function allergyNotice(push) {
+  if (cueRule !== 'allergy' || String(push ?? '').includes(`「${ctx.text}」`)) return {};
+  return { push: [push, `客人提到過敏：\n「${ctx.text}」`].filter(Boolean).join('\n\n') };
+}
 const finish = o => [{ json: { ...base, intent: null, has_question: false, missing: [], errors: [],
-  booking_op: null, booking: null, draft_op: 'none', draft_next: null, push: null, answer_mode: null, ...o, ai, ai_raw: raw } }];
+  booking_op: null, booking: null, draft_op: 'none', draft_next: null, push: null, answer_mode: null, ...o, ...allergyNotice(o.push), ai, ai_raw: raw } }];
 
 // 草稿的一列：訂位中的欄位和包廂大小，加上等客人回答的事（確定與否、選第幾筆、改成什麼）
 function draftRow(fields, asked, p = {}) {
@@ -349,6 +355,24 @@ const INFO_LABEL = { hours: '營業時間', booking: '訂位', rooms: '包廂', 
 const info = ctx.store_info ?? {};
 const TO_STORE = '這個問題小幫手答不出來，已經轉給店家，店家會再回覆您。';
 
+// ===== 線索字：店家資料裡沒寫、要店家自己回答的話題 =====
+// 過敏答錯會傷到人，所以不管要套模板還是 AI 回答，問題裡有這些字就轉給店家
+const ALLERGY_CUE = /過敏|花生|堅果|麩質|小麥/;
+// 其他的只在要套模板時看：模板只會照主題回固定的資料，看不出客人問的事資料裡沒有。AI 回答的有 found 和 Check Answer 檢查
+// 字是照 store-kb-qa 的 grade.py 的 CUE（6 類），「唱歌、上台」改窄成客人自己要唱，
+// 「活的」不算「生活的」，「經營」「可以唱」後面在問時間的也不算（問的是營業時間、表演時間，模板答得出來）
+const TEMPLATE_CUES = [
+  /產地|食材來源|(?<!生)活的|冷凍|味精|添加|辣/,                                 // 過敏與食材（過敏的字在上面）
+  /優惠|折扣|打折|會員|集點|點數|喝到飽|吃到飽|暢飲/,                            // 優惠與會員
+  /寵物|狗|貓|蛋糕|拖鞋|服裝|自己的麥克風|自己帶樂器/,                           // 店內規範
+  /(?:可以|能|想|想要|讓|開放)(?:我們|我|自己|客人|在包廂裡?|在裡面|也|去|來|上去|上)*(?:唱|上台|表演)(?!到|多久|幾點)/,   // 店內規範：客人自己要唱
+  /先點菜|預先點|菜單上沒有|菜單外|請師傅|盒子錢|餐盒費/,                        // 點餐規定
+  /wifi|無線網路|颱風|天災|停電|同一個老闆|經營(?!到|多久|時間)|等多久|隔音/i,   // 營運與設施
+  /轉帳|匯款|訂金怎麼付/,                                                        // 訂金與付款
+];
+const cueText = String(ctx.text ?? '');
+const cueRule = ALLERGY_CUE.test(cueText) ? 'allergy' : TEMPLATE_CUES.some(r => r.test(cueText)) ? 'template' : null;
+
 // ===== 客人是不是指明別家分店 =====
 // 店家資料只有民權店的。客人指明別家時不能套模板，直接轉給店家，不呼叫 AI
 // 店名清單：store-kb-qa 的 branches.json 扣掉民權店，去掉「店」字；別的叫法是沒有民權店的縣市和簡稱
@@ -391,7 +415,8 @@ function templateAnswer(topic) {
 }
 // 給 AI 的店家資料，和檢查 AI 回答時要用的清單（菜名、表演者、資料裡出現過的金額）
 function qaPack(topics) {
-  const lines = ['店家資訊：', ...Object.entries(info).map(([k, v]) => `- ${INFO_LABEL[k] ?? k}：${v}`)];
+  // 今天的日期照 now_iso（台北時間）算；沒有這一行，AI 對不上「今晚」「明天」是節目表的哪一天
+  const lines = [`今天是 ${local.getUTCFullYear()} 年 ${showDate(dayToStr(today))}`, '店家資訊：', ...Object.entries(info).map(([k, v]) => `- ${INFO_LABEL[k] ?? k}：${v}`)];
   lines.push('', '菜單：', ...menuRows.map(m => `- ${m.name}（${m.category}）NT$${m.price}${m.description ? `：${m.description}` : ''}${m.tags ? `【${m.tags}】` : ''}`));
   let performers = [];
   if (topics.includes('performance')) {
@@ -404,22 +429,127 @@ function qaPack(topics) {
     ...Object.values(info).flatMap(v => [...String(v).matchAll(/NT\$\s?([\d,]+)/g)].map(m => Number(m[1].replace(/,/g, ''))))];
   return { qa_data: lines.join('\n'), qa_menu: menuRows.map(m => m.name), qa_performers: performers, qa_prices: prices };
 }
+// ===== 問法對不對得上模板 =====
+// 模板只會貼固定的資料，所以要整則訊息都看得懂才套：切成幾段，每一段從頭到尾都要能用下面的詞拼滿，
+// 而且客人問的每個主題，至少有一段是模板答得出來的問法。有一個字不認得（節日、廚房、停車、點歌…），就交給 AI。
+const alt = (...a) => a.join('|');
+const NUM = '(?:[0-9]+|[一二兩三四五六七八九十]+)';
+const GREET = alt('[你您妳]好', '哈[囉嘍]', '嗨', 'hi', 'hello', '早安', '午安', '晚安', '不好意思', '打擾(?:一下|了)?', '抱歉', '謝謝[您你妳]?', '感謝[您你妳]?', '感恩', '麻煩[您你妳]?了?', '拜託了?', '老闆', '店家', '小編');
+const ASKS = alt('我?想?先?請?問一?下?', '我?想?請問一?下?', '我?想?請教一?下?', '我?想(?:要)?(?:知道|確認)一?下?', '順便問一?下?', '可以看一?下?', '幫我看一?下?', '對了', '那');
+const TONE = alt('嗎', '呢', '啊', '阿', '喔', '哦', '噢', '耶', '欸', '誒', '啦', '吧', '呀', '了', '的', 'ㄇ', 'ㄋ', 'ㄚ', 'ㄟ', '哈+', 'ㄏ+', 'q+', 'xd+');
+const YOU = alt('[你您妳][們ㄇ](?:家|店)?', '貴店', '店裡', '店內', '這[邊裡間]', '民權店?');
+const COMMON = alt(GREET, ASKS, TONE, YOU, '大概', '大約', '差不多', '到底', '通常', `從(?:${STORE_NAMES})(?:過去|過來|出發)`);
+const WEEKDAY = '(?:這個?|下個?|本)?(?:週|周|禮拜|星期|拜)[一二三四五六日天]';
+const PART_OF_DAY = '早上|上午|中午|下午|傍晚|晚上|半夜|凌晨';
+const CLOCK = `${NUM}(?:點半?|點${NUM}分|:[0-9]{2})(?:左右|前|後)?`;
+const NEAR_DAY = alt('今[天日晚]', '明[天晚]', '大?後天', WEEKDAY, PART_OF_DAY);
+const CALENDAR = alt(`${NUM}月${NUM}[日號]`, '[0-9]{1,2}/[0-9]{1,2}', `${NUM}[號日]`);
+const PEOPLE = `(?:一共|總共|我們?一家)?${NUM}(?:幾|多)?(?:個|位|名)?(?:大人|人)?(?:左右)?`;
+const ROOM = '[大小]?(?:包廂|包箱|包相|包間)[ab]?';
+const PERF = '(?:駐唱表演|現場(?:表演|演唱|駐唱|音樂)|駐唱|表演|演出|唱歌|演唱|唱|上台)';
+const WHO = '(?:誰|哪一?[位個組])(?:歌手|樂團|藝人|表演者|駐唱)?';
+// 表演者照節目表，加上去掉「樂團、三重奏」的簡稱
+const NAMES = [...new Set(perfs.map(x => String(x.performer)))].flatMap(n => [n, n.replace(/(?:樂團|三重奏)$/, ''), ...(n.match(/三重奏$/) ?? [])])
+  .filter(n => n.length > 1).map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') || '(?!)';
+// 訂位時間、一次用多久：營業時間和包廂的模板都有寫
+const BOOKING_ASKS = [
+  '最[晚早](?:可以|能)?(?:訂位?|預約)(?:到)?幾點(?:的?(?:位子|位置|包廂))?',
+  `(?:可以|能|可不可以|能不能)(?:訂位?|預約)(?:${PART_OF_DAY})?${CLOCK}的?(?:位子|位置|包廂)?`,
+  `(?:${ROOM})?(?:一次|每次|最多|可以|能)*(?:用|坐|待|使用)(?:多久|幾個?小時)`,
+];
+// 每個主題：words 是可以出現的其他詞（時間、人數…），asks 是模板答得出來的問法
+const FORMS = {
+  // 營業時間：模板說的是「每天」。幾月幾號、幾號不算認得的詞，因為可能是節日，模板答不了
+  hours: { words: alt(NEAR_DAY, CLOCK, '平日', '週末', '每[天日]', '都', '會', '要', '還', '也', '現在', '目前', '我們?', '過去', '到', '去'), asks: [
+    '營業時間(?:是|到|從)*(?:幾點(?:到幾點)?|多少|什麼時候)?',
+    '(?:開門?|開店|營業|經營)(?:時間)?(?:是|到|至)*(?:幾點(?:到幾點)?|多晚|什麼時候)',
+    '(?:打烊|關門|關店|結束營業)(?:時間)?是?(?:幾點|什麼時候)',
+    '(?:幾點|多早|多晚|什麼時候)(?:會|要)?(?:開門|開店|開始營業|營業|開|打烊|關門|關店|關|結束營業)',
+    '(?:有沒有|還有|有|會不會|會|還)在?(?:開門?|營業)著?',
+    ...BOOKING_ASKS] },
+  // 包廂：不收時間。「週六有包廂嗎」問的是有沒有空位，模板答不了
+  room: { words: alt(ROOM, PEOPLE, '各', '都', '會', '要', '我們?', '想?訂', '(?:同|這)?一間', '一次', '每次', '如果', '只有', '的話'), asks: [
+    `(?:有沒有|有)?(?:${ROOM}的?)?(?:最低消費|基本消費|低[消銷])(?:(?:是|要|大概|各)*(?:多少(?:錢|元)?|怎麼[算收]|幾[塊元千]))?`,
+    `${ROOM}(?:一個?小時|一次|一間)?(?:要|是|大概)*(?:多少錢|怎麼算錢?)`,
+    '(?:最多|可以|能|大概)*(?:坐|容納|塞|進)?(?:最多)?(?:幾|多少)個?[人位]',
+    '(?:坐不|塞不|容不)?(?:坐|塞|擠|容納)[得的]下',
+    `(?:可以|能)(?:坐|容納|塞)${PEOPLE}`,
+    '(?:總共|一共|共)?有?(?:幾|多少)間',
+    `(?:有沒有|有)${ROOM}`,
+    ...BOOKING_ASKS] },
+  // 表演：模板只查一天的節目表。每天、下個月、哪一天這種問法不算認得的詞；一則說了兩天也不套（formFits）
+  performance: { words: alt(NEAR_DAY, CALENDAR, NAMES, '那[組團]', '會', '要', '現在', '目前'), asks: [
+    `(?:有|由|會?是)?${WHO}(?:在|要|會|來)*${PERF}`,
+    `(?:${PERF}|歌手|表演者|樂團)的?人?(?:是|有)${WHO}`,
+    `(?:有沒有|有)(?:安排)?(?:人|樂團|歌手)?(?:在|來|要|會)*${PERF}`,
+    '(?:有沒有|有)(?:安排)?(?:樂團|歌手)',
+    `有?(?:什麼|哪些)(?:${PERF}|節目|樂團|歌手)`,
+    `${PERF}(?:時間)?(?:大概|是|會|從|可以)*(?:唱|表演)?(?:到)?幾點(?:開始|結束)?${PERF}?`,
+    `幾點(?:開始|會|有|要)*${PERF}`,
+    `(?:是|都)?(?:${PERF}|音樂)?的?是?(?:什麼|哪種|哪一種)(?:類型|風格|曲風)的?(?:歌|音樂|表演)?`,
+    '(?:表演|駐唱|節目)(?:名單|表|單|時間表)',
+    `(?:${NAMES})(?:那[組團])?(?:${NEAR_DAY}|${CALENDAR})*(?:有沒有|會不會|有|會)(?:在|來)?(?:${PERF}|在|來)`] },
+};
+// 訂位訊息裡的訂位資料（姓名、電話另外拿掉）
+const BOOKING_WORDS = alt(COMMON, NEAR_DAY, CALENDAR, CLOCK, PEOPLE, ROOM, '我們?', '想', '要', '幫我', '訂位?', '預約', '[大小]的', '一間', '姓名', '名字', '電話', '手機', '叫');
+const whole = s => new RegExp(`^(?:${s})$`, 'i');
+const FORM_RE = Object.fromEntries(Object.entries(FORMS).map(([t, f]) => [t, { words: whole(alt(COMMON, f.words)), asks: whole(f.asks.map(a => `(?:${a})`).join('|')) }]));
+const BOOKING_RE = whole(BOOKING_WORDS);
+const DAY_RE = new RegExp(alt('今[天日晚]', '明[天晚]', '大?後天', WEEKDAY, CALENDAR), 'g');
+// 一段能不能用認得的詞從頭拼到尾：0 不能；1 能，但沒有在問；2 能，而且有模板答得出來的問法
+function spell(seg, words, asks) {
+  const best = [1, ...Array(seg.length).fill(0)];
+  for (let i = 0; i < seg.length; i++) if (best[i]) for (let j = i + 1; j <= seg.length; j++) {
+    const w = seg.slice(i, j);
+    if (asks?.test(w)) best[j] = 2;
+    else if (words.test(w)) best[j] = Math.max(best[j], best[i]);
+  }
+  return best[seg.length];
+}
+let formResult = null;
+function formFits() {
+  if (formResult !== null) return formResult;
+  const topics = topicsOf(ai), booking = ai.intent !== 'question';
+  let text = String(ctx.text ?? '').normalize('NFKC').replace(/臺/g, '台').replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, ' ');
+  if (!text.trim()) return (formResult = true);               // 沒有原文可以比（只有測試會這樣）
+  if (booking) {                                              // 訂位訊息：電話和姓名換成分段，剩下的日期、時間、人數照 BOOKING_WORDS 認
+    text = text.replace(/\+?[0-9][0-9()\- ]{7,}[0-9]/g, ',');
+    if (!isBlank(ai.name)) text = text.replace(String(ai.name).normalize('NFKC'), ',');
+  }
+  if (topics.includes('performance') && (text.match(DAY_RE) ?? []).length > 1) return (formResult = false);
+  text = text.replace(/(?<![0-9]):|:(?![0-9])/g, ',');       // 冒號只留時間裡的（19:00）
+  const segs = text.replace(/\s+(?=[0-9a-z])|(?<=[0-9a-z])\s+/gi, '').split(/[\s,。、!?;…~～「」()"'.]+/).filter(Boolean);
+  const asked = new Set();
+  const ok = segs.every(s => {
+    if (s.length > 40) return false;
+    const got = topics.filter(t => FORM_RE[t]).map(t => [t, spell(s, FORM_RE[t].words, FORM_RE[t].asks)]).filter(([, n]) => n);
+    for (const [t, n] of got) if (n === 2) asked.add(t);
+    return got.length > 0 || (booking && spell(s, BOOKING_RE, null) > 0);
+  });
+  return (formResult = ok && topics.every(t => asked.has(t)));
+}
 function answerQuestion(topics) {
   const needAi = topics.length === 0 || topics.some(t => t === 'menu' || t === 'other');
+  const push = `客人的問題小幫手答不出來：\n「${ctx.text}」`;
+  if (cueRule === 'allergy') return { mode: 'cue', push };
   if (!needAi) {
-    if (otherStoreRule) return { mode: 'other_store', push: `客人的問題小幫手答不出來：\n「${ctx.text}」` };
-    const parts = topics.map(templateAnswer);
+    // 線索字先看、店名後看：現在兩種都是轉給店家；接上 20 家的資料之後，指明別家的會改由 AI 回答，有線索字的還是要轉給店家
+    if (cueRule) return { mode: 'cue', push };
+    if (otherStoreRule) return { mode: 'other_store', push };
+    // 模板只會回固定的資料：整則訊息都對得上模板答得出來的問法才套，對不上就交給 AI
+    const parts = formFits() ? topics.map(templateAnswer) : [null];
     if (parts.every(Boolean)) return { mode: 'template', text: parts.join('\n\n') };
   }
   return { mode: 'ai', ...qaPack(topics) };
 }
+const goesToStore = qa => qa.mode === 'cue' || qa.mode === 'other_store';   // 直接轉給店家，不套模板、不呼叫 AI
 // 訂位訊息裡順便問了問題：模板直接接在回覆後面；要 AI 回答的，交給下一步接
 let qaExtra = null;
 function withAnswer(o) {
   if (!qaExtra) return { ...o, reply: o.reply + STORE_NOTE };
   if (qaExtra.mode === 'template') return { ...o, reply: `${o.reply}\n\n${qaExtra.text}${STORE_NOTE}` };
-  // 問的是別家：回覆後面說已經轉給店家；訂位自己的通知和這個問題的通知都要送
-  if (qaExtra.mode === 'other_store') return { ...o, answer_mode: 'other_store', reply: `${o.reply}\n\n${TO_STORE}${STORE_NOTE}`,
+  // 有線索字或問的是別家：回覆後面說已經轉給店家；訂位自己的通知和這個問題的通知都要送
+  if (goesToStore(qaExtra)) return { ...o, answer_mode: qaExtra.mode, reply: `${o.reply}\n\n${TO_STORE}${STORE_NOTE}`,
     push: [o.push, qaExtra.push].filter(Boolean).join('\n\n') };
   const { mode, ...pack } = qaExtra;
   return { ...o, answer_mode: 'ai', ...pack, reply_prefix: o.reply, reply_suffix: STORE_NOTE };
@@ -438,8 +568,10 @@ function askRoom(merged, free, errs) {
   else q = `這個時段${TYPE_NAME[free[0] === 'small' ? 'large' : 'small']}已經訂滿了，只剩${name}，要訂${name}嗎？要的話請回「好」，或告訴我其他時間。`;
   // 這裡附的是民權店的包廂；客人指明別家時要標出來，免得以為是那一家的
   parts.push(q + (info.rooms ? `\n（${otherStoreRule ? '民權店的包廂：' : ''}${info.rooms}）` : ''));
-  // 問包廂大小時已經附上包廂說明；客人問的如果是包廂，就不再重複回答。問的是別家的包廂不算：這裡附的是民權店的
-  if (qaExtra && qaExtra.mode !== 'other_store' && info.rooms && topicsOf(ai).includes('room')) {
+  // 問包廂大小時已經附上包廂說明；客人問的如果是包廂，就不再重複回答。要轉給店家的問題不算，不能丟掉
+  // 問包廂、但包廂說明答不出來的（問法對不上模板），也不能丟掉，照樣交給 AI
+  const onlyFixed = topicsOf(ai).every(t => t !== 'menu' && t !== 'other');
+  if (qaExtra && !goesToStore(qaExtra) && !(onlyFixed && qaExtra.mode === 'ai') && info.rooms && topicsOf(ai).includes('room')) {
     const rest = topicsOf(ai).filter(t => t !== 'room');
     qaExtra = rest.length ? answerQuestion(rest) : null;
   }
@@ -565,8 +697,8 @@ if (intent === 'question') {
   if (qa.mode === 'template') {
     return finish({ action: 'answer', intent, answer_mode: 'template', ...clearPending(), reply: qa.text + reminder() });
   }
-  if (qa.mode === 'other_store') {
-    return finish({ action: 'answer', intent, answer_mode: 'other_store', ...clearPending(), reply: TO_STORE + reminder(), push: qa.push });
+  if (goesToStore(qa)) {
+    return finish({ action: 'answer', intent, answer_mode: qa.mode, ...clearPending(), reply: TO_STORE + reminder(), push: qa.push });
   }
   const { mode, ...pack } = qa;
   return finish({ action: 'answer', intent, answer_mode: 'ai', ...pack, reply_prefix: '', reply_suffix: reminder(),

@@ -322,7 +322,29 @@ async function testCheckAnswer() {
   check(!r.answer_ok && r.push, 'AI 回傳不是 JSON 就不用');
   r = await run(A(true, '我們的招牌是雞喔，NT$380。', ['三杯雞']));
   check(!r.answer_ok && r.answer_problems.some(x => x.includes('照原樣')), '列了菜名但回答裡沒照原樣寫就不用');
-  console.log('Check Answer：10 個');
+  // 名單後面加了全形括號：去掉結尾的括號再比一次；名單上沒有的，加了括號還是要擋
+  const D2 = { ...d, qa_menu: ['三杯雞', '滷肉飯（大）'], qa_performers: ['小安', '阿哲'] };
+  const list = async (answer, dishes, performers) => (await runNode('check-answer.js', [{ text: JSON.stringify({ found: true, answer, dishes, performers }) }], { Decide: D2 }))[0];
+  const cases = [
+    [true, '表演者加了類型', '19:00 是小安（吉他彈唱），20:30 是阿哲（鋼琴）。', [], ['小安（吉他彈唱）', '阿哲（鋼琴）']],
+    [true, '表演者照原字', '19:00 是小安，20:30 是阿哲。', [], ['小安', '阿哲']],
+    [true, '菜名加了分類', '推薦三杯雞（熱炒）。', ['三杯雞（熱炒）'], []],
+    [true, '名單上的名字本來就有括號', '有滷肉飯（大）。', ['滷肉飯（大）'], []],
+    [false, '名單上沒有的人名加了括號', '20:30 是小美（鋼琴）。', [], ['小美（鋼琴）']],
+    [false, '一個在名單上、一個不在，都加了括號', '19:00 是小安（吉他彈唱），20:30 是小美（鋼琴）。', [], ['小安（吉他彈唱）', '小美（鋼琴）']],
+    [false, '那一天節目表沒有的表演者加了括號', '20:30 是夏夜樂團（流行翻唱）。', [], ['夏夜樂團（流行翻唱）']],
+    [false, '名單上沒有的菜名加了括號', '推薦紅燒牛肉麵（湯麵）。', ['紅燒牛肉麵（湯麵）'], []],
+    [false, '名單上的名字有括號，AI 寫成別的括號', '有滷肉飯（小）。', ['滷肉飯（小）'], []],
+    [false, '括號不在結尾', '20:30 是（鋼琴）阿哲。', [], ['（鋼琴）阿哲']],
+    [false, '只有括號', '20:30 是（鋼琴）。', [], ['（鋼琴）']],
+    [false, '連續兩個括號只去掉最後一個', '20:30 是阿哲（鋼琴）（第二場）。', [], ['阿哲（鋼琴）（第二場）']],
+    [false, '列了加括號的名字，但回答裡沒照原樣寫', '今天晚上有表演喔。', [], ['阿哲（鋼琴）']],
+  ];
+  for (const [want, name, answer, dishes, performers] of cases) {
+    r = await list(answer, dishes, performers);
+    check(r.answer_ok === want && (want ? r.reply === answer && !r.push : r.reply.includes('店家會再回覆') && !!r.push), `名單的括號（${want ? '照用' : '要擋'}）：${name}`, JSON.stringify(r.answer_problems));
+  }
+  console.log('Check Answer：', 10 + cases.length, '個');
 }
 
 async function testPrepare() {
@@ -421,6 +443,238 @@ async function testOtherStore() {
   for (const [ok, name, detail] of t) check(ok, name, detail);
   console.log('別家分店：', t.length, '個');
 }
+async function testCues() {
+  // 9. 線索字：店家資料裡沒寫的話題，轉給店家，不套模板；過敏不管走模板還是 AI 都轉
+  const now = '2026-11-03T15:00:00+08:00';
+  const at19 = { date_kind: 'absolute', month: 11, day: 20, hour: 7, minute: 0, period: 'evening' };
+  const ASKED = '已經轉給店家', NOTE = '提醒您：這個帳號收的是民權店的訂位。要訂別家分店，請直接聯絡那一家。';
+  const count = (s, w) => String(s).split(w).length - 1;
+  const ask = (text, topics, extra = {}) => decideOnce(now, X({ intent: 'question', has_question: true, topics, ...extra }), null, [], text);
+  const book = (text, extra = {}) => decideOnce(now, { ...at19, ...extra }, null, [], text);
+  const toStore = text => `客人的問題小幫手答不出來：\n「${text}」`;
+  const t = [];
+  let text, j;
+  // 要套模板的問題，有線索字就轉給店家（每一類一句）
+  for (const [q, topics] of [['包廂可以唱歌嗎', ['room']], ['颱風天有開嗎', ['hours']], ['包廂有隔音嗎？聽得到外面駐唱嗎', ['room', 'performance']],
+    ['可以帶自己的麥克風或樂器上去表演嗎', ['performance']], ['包廂可以帶狗嗎', ['room']], ['訂包廂可以轉帳嗎', ['room']], ['包廂有會員價嗎', ['room']],
+    ['包廂要不要先點菜', ['room']], ['包廂的菜會不會辣', ['room']], ['包廂有WiFi嗎', ['room']]]) {
+    j = await ask(q, topics);
+    t.push([j.action === 'answer' && j.answer_mode === 'cue' && j.reply === '這個問題小幫手答不出來，已經轉給店家，店家會再回覆您。' && j.push === toStore(q), `線索字：${q}`, j.reply]);
+  }
+  // 模板答得出來的照樣套模板
+  for (const [q, topics] of [['今天晚上誰唱歌', ['performance']], ['三重奏那組幾點上台', ['performance']], ['想問今晚有表演嗎', ['performance']],
+    ['駐唱可以唱到幾點', ['performance']], ['你們經營到幾點', ['hours']], ['包廂低消多少', ['room']]]) {
+    j = await ask(q, topics);
+    t.push([j.answer_mode === 'template' && !j.push && !j.reply.includes(ASKED), `不是線索字：${q}`, j.reply]);
+  }
+  // 「過生活的店」問法規則不認得，會交給 AI；重點是沒有被線索字「活的」轉走
+  j = await ask('過生活的店營業到幾點', ['hours']);
+  t.push([j.answer_mode === 'ai' && !j.push, '不是線索字：過生活的店營業到幾點（交給 AI）', j.answer_mode]);
+  // 過敏：主題是 menu、other（本來要 AI 回答）也直接轉給店家，不呼叫 AI
+  for (const [q, topics] of [['我對蝦子過敏，哪些菜有放蝦', ['menu']], ['客家小炒有沒有加花生', ['menu']], ['有堅果嗎', ['other']], ['醬油有小麥嗎', []], ['我麩質不耐，包廂低消多少', ['room']]]) {
+    j = await ask(q, topics);
+    t.push([j.answer_mode === 'cue' && j.reply.includes(ASKED) && j.push === toStore(q) && !j.qa_data, `過敏（主題 ${topics.join('、') || '沒標'}）：${q}`, JSON.stringify([j.answer_mode, j.reply])]);
+  }
+  // 其他線索字只在要套模板時看：要 AI 回答的照舊走 AI
+  for (const [q, topics] of [['三杯雞會辣嗎', ['menu']], ['可以帶寵物嗎？', ['other']], ['開到幾點？可以帶狗嗎', ['hours', 'other']]]) {
+    j = await ask(q, topics);
+    t.push([j.answer_mode === 'ai' && !!j.qa_data && !j.push, `要 AI 回答的不看線索字：${q}`, j.answer_mode]);
+  }
+  // 線索字和店名同時命中：線索字先
+  text = '南港店的包廂可以唱歌嗎';
+  j = await ask(text, ['room']);
+  t.push([j.answer_mode === 'cue' && count(j.reply, ASKED) === 1 && j.push === toStore(text) && !/NT\$/.test(j.reply), '線索字和店名同時命中：算線索字，只轉一次', JSON.stringify([j.answer_mode, j.reply, j.push])]);
+  text = '訂士林店 11/20 晚上7點 4位 王 0912345678，包廂可以唱歌嗎';
+  j = await book(text, { room_type: null, has_question: true, topics: ['room'] });
+  t.push([j.action === 'ask_room' && j.answer_mode === 'cue' && count(j.reply, ASKED) === 1 && j.push === toStore(text) && count(j.reply, NOTE) === 1 && count(j.reply, '（民權店的包廂：') === 1,
+    '訂位時同時命中：問題轉給店家，提醒和包廂標示照舊', j.reply]);
+  // 訂位訊息順便問線索字問題：問題不能丟掉，訂位照常
+  text = '11/20 晚上7點 4位 王 0912345678，包廂可以唱歌嗎';
+  j = await book(text, { room_type: null, has_question: true, topics: ['room'] });
+  t.push([j.action === 'ask_room' && count(j.reply, ASKED) === 1 && j.push === toStore(text) && !j.reply.includes('民權店') && j.draft_next?.asked === 'room_type', '問包廂大小時又問線索字問題：問題轉給店家', j.reply]);
+  j = await book(text, { room_type: null, has_question: true, topics: ['room', 'hours'] });
+  t.push([j.action === 'ask_room' && count(j.reply, ASKED) === 1 && j.push === toStore(text) && !j.reply.includes('營業時間'), '同上，主題有兩個：只轉一次', j.reply]);
+  text = '11/20 晚上7點 4位 小包廂 王 0912345678，颱風天有開嗎';
+  j = await book(text, { has_question: true, topics: ['hours'] });
+  t.push([j.action === 'create_booking' && j.push.startsWith('新訂位待確認') && j.push.endsWith(toStore(text)) && count(j.reply, ASKED) === 1, '訂位成立又問線索字問題：兩個通知都在', j.push]);
+  text = '想訂 11/20 晚上7點，包廂可以帶狗嗎';
+  j = await book(text, { people: null, name: null, phone: null, room_type: null, has_question: true, topics: ['room'] });
+  t.push([j.action === 'save_draft' && j.push === toStore(text) && count(j.reply, ASKED) === 1, '資料不齊又問線索字問題', j.reply]);
+  text = '11/20 晚上7點 4位 小包廂 王 0912345678，我對花生過敏，有什麼可以吃';
+  j = await book(text, { has_question: true, topics: ['menu'] });
+  t.push([j.action === 'create_booking' && j.answer_mode === 'cue' && j.push.startsWith('新訂位待確認') && j.push.endsWith(toStore(text)) && !j.qa_data, '訂位成立又問過敏：不呼叫 AI，兩個通知都在', j.push]);
+  // 沒問問題：訂位照常，不轉給店家
+  for (const q of ['11/20 晚上7點 4位 小包廂 王 0912345678，我們會帶蛋糕', '11/20 晚上7點 4位 小包廂 王 0912345678，我們有人不吃辣']) {
+    j = await book(q);
+    t.push([j.action === 'create_booking' && j.answer_mode === null && !j.reply.includes(ASKED) && j.push.startsWith('新訂位待確認') && !j.push.includes('答不出來'), `沒問問題、有線索字：訂位照常（${q.split('，')[1]}）`, j.push]);
+  }
+  j = await book('11/20 晚上7點 4位 王 0912345678，我們會帶蛋糕', { room_type: null });
+  t.push([j.action === 'ask_room' && !j.push && !j.reply.includes(ASKED), '沒問問題的「我們會帶蛋糕」、還沒選大小：照常問包廂大小', j.reply]);
+  for (const [ok, name, detail] of t) check(ok, name, detail);
+  console.log('線索字：', t.length, '個');
+}
+async function testAllergyNotice() {
+  // 10. 客人提到過敏、沒有問問題：馬上通知店家並附原文，訂位流程和回覆不變；同一則訊息不重複通知
+  const now = '2026-11-03T15:00:00+08:00';
+  const at19 = { date_kind: 'absolute', month: 11, day: 20, hour: 7, minute: 0, period: 'evening' };
+  const none = { people: null, name: null, phone: null, room_type: null, date_kind: 'none', month: null, day: null, hour: null, minute: null, period: null };
+  const count = (s, w) => String(s).split(w).length - 1;
+  const mine = (id, date, extra = {}) => ({ id, user_id: 'X', date, time: '19:00', people: 4, name: '王', phone: '0912345678', room: 'A', status: '待確認', ...extra });
+  const full = [1, 2, 3].map(id => ({ id: id + 50, user_id: 'Y', date: '2026-11-20', time: '19:00', people: 2, name: '佔', phone: '0900000000', room: 'ABC'[id - 1], status: '待確認' }));
+  const t = [];
+  // 同一份 Read Message 輸出，原文有過敏、沒過敏各跑一次：除了原文和通知，其他欄位都要一樣
+  async function both(name, action, says, ai, { draft = null, bookings = [], pushStarts = null, base = '11/20 晚上7點' } = {}) {
+    const text = `${base}，${says}`, plain = base;
+    const a = await decideOnce(now, ai, draft, bookings, text), b = await decideOnce(now, ai, draft, bookings, plain);
+    const strip = o => { const { push, text: _t, ...r } = o; return JSON.stringify(r); };
+    const notice = `客人提到過敏：\n「${text}」`;
+    t.push([a.action === action && strip(a) === strip(b), `${name}：流程和回覆不變（${action}）`, JSON.stringify([a.action, a.reply])]);
+    t.push([a.push === [b.push, notice].filter(Boolean).join('\n\n') && count(a.push, notice) === 1 && !String(b.push ?? '').includes('過敏') && (pushStarts ? a.push.startsWith(pushStarts) : b.push === null),
+      `${name}：通知店家，附原文`, a.push]);
+  }
+  const A1 = '有人對花生過敏';
+  await both('資料不齊', 'save_draft', A1, { ...at19, people: null, name: null, phone: null, room_type: null });
+  await both('還沒選包廂大小', 'ask_room', A1, { ...at19, room_type: null });
+  await both('訂位成立', 'create_booking', A1, at19, { pushStarts: '新訂位待確認' });
+  await both('這個時段客滿', 'save_draft', A1, { ...at19, room_type: null }, { bookings: full });
+  await both('重複訂位', 'duplicate', A1, at19, { bookings: [mine(1, '2026-11-20')] });
+  await both('只提到過敏', 'none', '我對蝦子過敏', { ...none, intent: 'other' }, { base: '你好' });
+  const drafting = { date: '2026-11-20', time: '19:00', people: 4, name: null, phone: null, room_type: null, asked: 'name,phone' };
+  await both('訂位到一半只提到過敏', 'none', '我對蝦子過敏', { ...none, intent: 'other' }, { base: '對了', draft: drafting });
+  await both('選包廂大小時提到過敏', 'create_booking', '我小孩堅果過敏', { ...none, room_type: 'small' }, { base: '小包廂', pushStarts: '新訂位待確認',
+    draft: { ...drafting, name: '王', phone: '0912345678', asked: 'room_type' } });
+  // 取消
+  await both('要取消', 'ask_confirm', A1, { ...none, intent: 'cancel' }, { base: '我要取消', bookings: [mine(1, '2026-11-20')] });
+  await both('要取消、有兩筆', 'ask_pick', A1, { ...none, intent: 'cancel' }, { base: '我要取消', bookings: [mine(1, '2026-11-20'), mine(2, '2026-11-21')] });
+  await both('要取消、查不到訂位', 'none', A1, { ...none, intent: 'cancel' }, { base: '我要取消' });
+  const wait = p => ({ date: null, time: null, people: null, name: null, phone: null, room_type: null, asked: 'confirm', pending_booking_id: 1, ...p });
+  await both('確定取消', 'cancel_booking', A1, { ...none, intent: 'confirm' }, { base: '確定取消', bookings: [mine(1, '2026-11-20')], draft: wait({ pending_action: 'confirm_cancel' }), pushStarts: '訂位取消' });
+  await both('不取消了', 'none', A1, { ...none, intent: 'deny' }, { base: '先不要取消', bookings: [mine(1, '2026-11-20')], draft: wait({ pending_action: 'confirm_cancel' }) });
+  // 改期
+  const to21 = { ...none, intent: 'change', date_kind: 'absolute', month: 11, day: 21 };
+  await both('要改期', 'ask_confirm', A1, to21, { base: '改到 11/21', bookings: [mine(1, '2026-11-20')] });
+  await both('要改期、沒說改到哪天', 'ask_change', A1, { ...none, intent: 'change' }, { base: '我要改期', bookings: [mine(1, '2026-11-20')] });
+  await both('要改期、有兩筆', 'ask_pick', A1, to21, { base: '改到 11/21', bookings: [mine(1, '2026-11-20'), mine(2, '2026-11-25')] });
+  await both('確定改期', 'change_booking', A1, { ...none, intent: 'confirm' }, { base: '確定', bookings: [mine(1, '2026-11-20')], pushStarts: '訂位變更待確認',
+    draft: wait({ pending_action: 'confirm_change', pending_date: '2026-11-21', pending_time: '19:00', pending_people: 4, pending_room: 'small' }) });
+  // 五個字都算
+  for (const w of ['過敏', '花生', '堅果', '麩質', '小麥']) {
+    const text = `我不能碰${w}`, j = await decideOnce(now, X({ intent: 'other' }), null, [], text);
+    t.push([j.push === `客人提到過敏：\n「${text}」`, `「${w}」會通知`, j.push]);
+  }
+  // Read Message 回傳的不是 JSON，也要通知
+  let j = (await runNode('decide.js', [{ text: '看不懂' }], { Prepare: { source: 'test', user_id: 'U', now_iso: now, is_test: true, draft: null, bookings: [], text: '我對花生過敏' } }))[0];
+  t.push([j.push === '客人提到過敏：\n「我對花生過敏」', 'Read Message 的輸出讀不懂：照樣通知', j.push]);
+  // 有問問題：只有轉問題的那一則通知，不再加過敏通知
+  for (const [name, q, ai, bookings, n] of [
+    ['單純問問題', '我對花生過敏，有什麼可以吃', X({ intent: 'question', has_question: true, topics: ['menu'] }), [], 1],
+    ['訂位成立又問', '11/20 晚上7點，我對花生過敏，有什麼可以吃', { ...at19, has_question: true, topics: ['menu'] }, [], 2],
+    ['還沒選包廂大小又問', '11/20 晚上7點，我對花生過敏，包廂低消多少', { ...at19, room_type: null, has_question: true, topics: ['room'] }, [], 1]]) {
+    j = await decideOnce(now, ai, null, bookings, q);
+    t.push([count(j.push, `「${q}」`) === 1 && !j.push.includes('客人提到過敏') && j.push.split('\n\n').length === n && j.answer_mode === 'cue', `有問問題（${name}）：同一則不重複通知`, j.push]);
+  }
+  // 取消、改期的流程不回答問題，原文還是要送到店家
+  j = await decideOnce(now, { ...none, intent: 'cancel', has_question: true, topics: ['menu'] }, null, [mine(1, '2026-11-20')], '我要取消，因為我花生過敏，你們有嗎');
+  t.push([j.action === 'ask_confirm' && count(j.push, '「我要取消，因為我花生過敏，你們有嗎」') === 1, '取消時問過敏：通知一次', j.push]);
+  // 沒提到過敏的下一則不通知
+  j = await decideOnce(now, X({ room_type: 'small' }), { ...drafting, name: '王', phone: '0912345678', asked: 'room_type' }, [], '小包廂');
+  t.push([j.action === 'create_booking' && !j.push.includes('過敏'), '下一則沒提到過敏：不再通知', j.push]);
+  for (const [ok, name, detail] of t) check(ok, name, detail);
+  console.log('過敏通知：', t.length, '個');
+}
+async function testForms() {
+  // 11. 問法對得上模板才套模板：整則訊息有一個字不認得，就交給 AI
+  const now = '2026-11-03T15:00:00+08:00';
+  const at19 = { date_kind: 'absolute', month: 11, day: 20, hour: 7, minute: 0, period: 'evening' };
+  const ASKED = '已經轉給店家';
+  const ask = (text, topics, extra = {}) => decideOnce(now, X({ intent: 'question', has_question: true, topics, ...extra }), null, [], text);
+  const book = (text, extra = {}) => decideOnce(now, { ...at19, has_question: true, ...extra }, null, [], text);
+  const t = [];
+  let j, k;
+  // 模板答得出來的：照舊套模板
+  for (const [topic, qs] of Object.entries({
+    hours: ['你們營業到幾點？', '禮拜一有開嗎', '下午三點過去有開嗎？', '最晚可以訂幾點的位子', '可以訂早上 10 點半的位子嗎', '哈囉 請問現在有開嗎～', '營業時間'],
+    room: ['請問包廂一小時多少錢？', '包箱低消多少', '大包廂可以坐幾個人？', '8個人 小包廂坐得下嗎', '你們小包廂總共有幾間？', '包廂一次可以用多久', '請問有低消嗎？'],
+    performance: ['今天晚上有誰表演？', '這週六有什麼表演', '下週一有表演嗎', '小安今天幾點開始唱', '晚星三重奏今天有來嗎', '禮拜五駐唱唱到幾點結束？', '11/20 有駐唱嗎', '禮拜三晚上是唱什麼類型的歌啊'] })) {
+    for (const q of qs) { j = await ask(q, [topic]); t.push([j.answer_mode === 'template' && !j.push && !j.reply.includes(ASKED), `問法對得上：${q}`, JSON.stringify([j.answer_mode, j.reply])]); }
+  }
+  // 對不上的：交給 AI，不能貼模板的內容
+  for (const [topic, qs] of Object.entries({
+    hours: ['中秋節開到幾點', '聖誕節有營業嗎', '1/1有開嗎', '下雨天有開嗎', '廚房開到幾點', '停車場開到幾點', '外帶有營業嗎'],
+    performance: ['今天有誰唱歌可以點歌嗎', '今晚有駐唱嗎要收錢嗎', '表演幾點開始可以進場佔位', '駐唱唱多久休息一次', '每天都有駐唱嗎', '下個月有表演嗎', '今天明天有表演嗎', '晚星三重奏禮拜幾上台'],
+    room: ['包廂低消多少可以帶外食嗎', '低消多少可以刷卡嗎', '有包廂嗎 可以抽菸嗎', '包廂可以坐多久才要補錢', '延長可以坐多久', '輪椅坐得下嗎', '週六有包廂嗎', '低消是一個人嗎'] })) {
+    for (const q of qs) { j = await ask(q, [topic]); t.push([j.answer_mode === 'ai' && !!j.qa_data && !j.push && j.reply_prefix === '', `問法對不上：${q}`, JSON.stringify([j.answer_mode, j.reply])]); }
+  }
+  // 一則問兩件事：兩個主題都要對得上
+  j = await ask('開到幾點？包廂低消多少', ['hours', 'room']);
+  t.push([j.answer_mode === 'template' && j.reply.includes('營業時間') && j.reply.includes('低消'), '兩個主題都對得上：兩段模板', j.reply]);
+  j = await ask('開到幾點？包廂有投影機嗎', ['hours', 'room']);
+  t.push([j.answer_mode === 'ai', '兩個主題只對上一個：整則交給 AI', j.answer_mode]);
+  j = await ask('開到幾點', ['hours', 'room']);
+  t.push([j.answer_mode === 'ai', '標了兩個主題，訊息只對上一個：交給 AI', j.answer_mode]);
+  j = await ask('包廂低消多少', ['hours']);
+  t.push([j.answer_mode === 'ai', '問法和標的主題對不起來：交給 AI', j.answer_mode]);
+  // 先後：線索字、店名在問法前面
+  j = await ask('颱風天幾點開門', ['hours']); t.push([j.answer_mode === 'cue', '線索字先看', j.answer_mode]);
+  j = await ask('南港店幾點開門', ['hours']); t.push([j.answer_mode === 'other_store', '店名先看', j.answer_mode]);
+  // 訂位訊息順便問：訂位資料不算「不認得的字」
+  j = await book('11/20 晚上7點 4位 小包廂 王 0912345678，開到幾點', { topics: ['hours'] });
+  t.push([j.action === 'create_booking' && j.answer_mode === null && j.reply.includes('營業時間：') && j.push.startsWith('新訂位待確認'), '訂位成立又問，對得上：接模板', j.reply]);
+  j = await book('11/20 晚上7點 4位 小包廂 王小明 0912-345-678 請問停車場開到幾點', { name: '王小明', topics: ['hours'] });
+  t.push([j.action === 'create_booking' && j.answer_mode === 'ai' && j.reply_prefix.startsWith('已收到') && j.push.startsWith('新訂位待確認') && !j.reply_prefix.includes('營業時間'), '訂位成立又問，對不上：交給 AI，訂位通知照舊', JSON.stringify([j.answer_mode, j.push])]);
+  k = (await runNode('check-answer.js', [{ text: A(false, '') }], { Decide: j }))[0];
+  t.push([k.reply.startsWith('已收到') && k.reply.includes(ASKED) && k.push.startsWith('新訂位待確認') && k.push.includes('停車場開到幾點'), '同上，AI 說不知道：回覆和兩個通知都在', JSON.stringify([k.reply, k.push])]);
+  j = await book('11/20 晚上7點 4位 王 0912345678，請問有低消嗎', { room_type: null, topics: ['room'] });
+  t.push([j.action === 'ask_room' && j.answer_mode === null && j.reply.split('低消').length === 3, '問包廂大小時問低消：包廂說明只出現一次，不另外回答', j.reply]);
+  j = await book('11/20 晚上7點 4位 王 0912345678，包廂可以帶外食嗎', { room_type: null, topics: ['room'] });
+  t.push([j.action === 'ask_room' && j.answer_mode === 'ai' && j.reply_prefix.includes('小包廂還是大包廂') && j.draft_next?.asked === 'room_type', '問包廂大小時問包廂說明答不出來的：問題不能丟掉，交給 AI', JSON.stringify([j.answer_mode, j.reply])]);
+  j = await book('11/20 晚上7點 4位 王 0912345678，包廂低消多少，開到幾點', { room_type: null, topics: ['room', 'hours'] });
+  t.push([j.action === 'ask_room' && j.answer_mode === null && j.reply.includes('營業時間：') && j.reply.split('\n\n').filter(p => p.startsWith('包廂：')).length === 0, '問包廂大小時問兩件，都對得上：只補營業時間', j.reply]);
+  j = await book('想訂 11/20 晚上7點，今天開到幾點', { people: null, name: null, phone: null, room_type: null, topics: ['hours'] });
+  t.push([j.action === 'save_draft' && j.answer_mode === null && j.reply.includes('營業時間：'), '資料不齊又問，對得上：接模板', j.reply]);
+  j = await book('想訂 11/20 晚上7點，包廂有投影機嗎', { people: null, name: null, phone: null, room_type: null, topics: ['room'] });
+  t.push([j.action === 'save_draft' && j.answer_mode === 'ai' && j.reply_prefix.includes('還需要') && !j.push, '資料不齊又問，對不上：交給 AI', JSON.stringify([j.answer_mode, j.reply_prefix])]);
+  for (const [ok, name, detail] of t) check(ok, name, detail);
+  console.log('問法：', t.length, '個');
+}
+async function testToday() {
+  // 12. 給 AI 的店家資料第一行是今天的日期和星期，照 now_iso 換成台北時間算
+  const t = [];
+  const ask = (now, text, topics, extra = {}) => decideOnce(now, X({ intent: 'question', has_question: true, topics, ...extra }), null, [], text);
+  const line = j => String(j.qa_data).split('\n')[0];
+  for (const [name, now, want] of [
+    ['下午', '2026-11-03T15:00:00+08:00', '今天是 2026 年 11/3（二）'],
+    ['跨日前一分鐘', '2026-11-03T23:59:00+08:00', '今天是 2026 年 11/3（二）'],
+    ['剛過午夜', '2026-11-04T00:00:00+08:00', '今天是 2026 年 11/4（三）'],
+    ['UTC 還是前一天，台北已經隔天', '2026-11-03T16:30:00Z', '今天是 2026 年 11/4（三）'],
+    ['UTC 跟台北同一天', '2026-11-03T15:59:00Z', '今天是 2026 年 11/3（二）'],
+    ['跨月', '2026-11-30T16:00:00Z', '今天是 2026 年 12/1（二）'],
+    ['跨年前', '2026-12-31T23:59:59+08:00', '今天是 2026 年 12/31（四）'],
+    ['跨年後', '2026-12-31T16:00:00Z', '今天是 2027 年 1/1（五）']]) {
+    const j = await ask(now, '有什麼推薦的菜', ['menu']);
+    t.push([j.answer_mode === 'ai' && line(j) === want && j.qa_data.split('\n')[1] === '店家資訊：' && j.qa_data.split('今天是').length === 2, `今天的日期（${name}）`, line(j)]);
+  }
+  // 節目的日期跟今天那一行對得起來：今晚、明天、跨年
+  const q = '今晚的駐唱可以點歌嗎';
+  let j = await ask('2026-11-03T15:00:00+08:00', q, ['performance'], { date_kind: 'offset', date_offset: 0 });
+  t.push([line(j) === '今天是 2026 年 11/3（二）' && j.qa_data.includes('\n11/3（二）的表演：\n'), '問今晚：今天和節目是同一天', j.qa_data.slice(-60)]);
+  j = await ask('2026-11-03T15:00:00+08:00', '明天的駐唱可以點歌嗎', ['performance'], { date_kind: 'offset', date_offset: 1 });
+  t.push([line(j) === '今天是 2026 年 11/3（二）' && j.qa_data.includes('\n11/4（三）的表演：\n'), '問明天：節目是隔天', j.qa_data.slice(-60)]);
+  j = await ask('2026-11-03T16:30:00Z', q, ['performance'], { date_kind: 'offset', date_offset: 0 });
+  t.push([line(j) === '今天是 2026 年 11/4（三）' && j.qa_data.includes('\n11/4（三）的表演：\n'), '剛過午夜問今晚：兩邊一起換日', j.qa_data.slice(-60)]);
+  j = await ask('2026-12-31T20:00:00+08:00', '明天的駐唱可以點歌嗎', ['performance'], { date_kind: 'offset', date_offset: 1 });
+  t.push([line(j) === '今天是 2026 年 12/31（四）' && j.qa_data.includes('\n2027/1/1（五）的表演：\n'), '跨年問明天：節目日期帶年份', j.qa_data.slice(-60)]);
+  // 訂位順便問、要 AI 回答的，也有
+  j = await decideOnce('2026-11-03T15:00:00+08:00', { date_kind: 'absolute', month: 11, day: 20, hour: 7, minute: 0, period: 'evening', has_question: true, topics: ['other'] }, null, [], '11/20 晚上7點 4位 小包廂 王 0912345678，可以停車嗎');
+  t.push([j.action === 'create_booking' && j.answer_mode === 'ai' && line(j) === '今天是 2026 年 11/3（二）', '訂位順便問：也有今天的日期', line(j)]);
+  // 客人看到的回覆不會有這一行：模板、轉給店家的都不帶店家資料
+  for (const [text, topics] of [['你們營業到幾點？', ['hours']], ['颱風天有開嗎', ['hours']], ['南港店有包廂嗎', ['room']]]) {
+    j = await ask('2026-11-03T15:00:00+08:00', text, topics);
+    t.push([j.answer_mode !== 'ai' && !j.qa_data && !j.reply.includes('今天是'), `不走 AI 的沒有這一行：${text}`, j.reply]);
+  }
+  for (const [ok, name, detail] of t) check(ok, name, detail);
+  console.log('今天的日期：', t.length, '個');
+}
 
 async function testSignature() {
   // 4. 簽章比對：Sign Body（Crypto 節點）算出的值放在 expected_signature，這裡用 Node 的 crypto 模擬它
@@ -450,6 +704,10 @@ async function testSignature() {
   await testRooms();
   await testCheckAnswer();
   await testOtherStore();
+  await testCues();
+  await testAllergyNotice();
+  await testForms();
+  await testToday();
   await testSignature();
   console.log(fail === 0 ? `全部通過（${pass} 項）` : `${fail} 項失敗，${pass} 項通過`);
   process.exit(fail ? 1 : 0);
